@@ -1,0 +1,89 @@
+name: Build HAP
+
+on:
+  # 仓库当前为沙箱底座（无 HAP 工程），push 触发会空跑报错；
+  # 推入 HarmonyOS 工程后如需 push 自动构建，把 push 块加回即可
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '分支或 tag（留空用默认分支）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: build-hap-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build unsigned HAP
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/fenzhuanvip/harmonyos-sandbox:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - name: Ensure build tools
+        run: |
+          set -eu
+          packages=()
+          command -v zip >/dev/null 2>&1 || packages+=(zip)
+          command -v unzip >/dev/null 2>&1 || packages+=(unzip)
+          command -v clang++ >/dev/null 2>&1 || packages+=(clang)
+          command -v python3 >/dev/null 2>&1 || packages+=(python3)
+          if [ ${#packages[@]} -gt 0 ]; then
+            apt-get update -qq
+            apt-get install -y -qq "${packages[@]}"
+          fi
+          node --version
+
+      - name: Install HarmonyOS dependencies
+        run: ohpm install --all
+
+      - name: Assemble unsigned release HAP
+        run: hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon --stacktrace
+
+      - name: Collect and verify HAP
+        run: |
+          set -eu
+          mkdir -p dist
+          find . -type f -name '*.hap' -path '*/outputs/*' \
+            -not -path './oh_modules/*' -not -path './node_modules/*' \
+            -exec cp -v {} dist/ \;
+          shopt -s nullglob
+          haps=(dist/*.hap)
+          if [ ${#haps[@]} -eq 0 ]; then
+            echo "::error::No HAP produced"
+            exit 1
+          fi
+          for hap in "${haps[@]}"; do
+            test -s "$hap"
+            echo "$hap: $(stat -c%s "$hap") bytes"
+          done
+
+      - name: Upload HAP to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tag="hap-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}"
+          gh release create "$tag" dist/*.hap \
+            --title "HAP ${GITHUB_SHA::7}" \
+            --notes "自动构建：${GITHUB_SHA}（${GITHUB_REF_NAME}）" \
+            --target "$GITHUB_SHA"
+          echo "Release created: $tag"

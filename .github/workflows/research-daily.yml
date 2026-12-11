@@ -1,0 +1,96 @@
+name: Research Daily
+
+on:
+  schedule:
+    - cron: '30 7 * * 1-5'   # UTC 07:30 = 北京 15:30, 交易日盘后
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: '股票代码，逗号分隔（留空用默认 20 只池）'
+        required: false
+        default: ''
+      source:
+        description: '数据源'
+        required: false
+        default: 'ak'
+        type: choice
+        options:
+          - ak
+          - yf
+
+permissions:
+  contents: write
+
+concurrency:
+  group: research-daily
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  run:
+    name: Build dataset & train LGBM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install deps
+        run: pip install --no-cache-dir -r research/requirements.txt
+
+      - name: Download data cache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download data-cache -p 'AK_*.csv' -p 'YF_*.csv' \
+            -D cache -R "$GITHUB_REPOSITORY" || echo "无缓存（首次运行）"
+
+      - name: Build dataset
+        run: |
+          set -eu
+          args=()
+          [ -n "${{ inputs.symbols }}" ] && args+=(--symbols "${{ inputs.symbols }}")
+          python3 research/build_dataset.py \
+            --source "${{ inputs.source || 'ak' }}" \
+            --start "$(date -u -d '3 years ago' +%F)" \
+            --cachedir cache --outdir research_data \
+            "${args[@]+"${args[@]}"}"
+
+      - name: Train & evaluate
+        run: |
+          set -eu
+          python3 research/train_model.py \
+            --data research_data/dataset.csv --outdir reports
+
+      - name: Publish cache & reports
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          # 数据缓存: 固定 tag data-cache, 每次覆盖更新（限流兜底用）
+          if ! gh release view data-cache -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create data-cache cache/*.csv \
+              -t "Data Cache" \
+              -n "最近一次成功构建的行情缓存, 流水线拉取失败时兜底" \
+              -R "$GITHUB_REPOSITORY"
+          else
+            gh release upload data-cache cache/*.csv --clobber -R "$GITHUB_REPOSITORY"
+          fi
+          # 研究产物: 每次新 Release
+          tag="research-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" reports/* research_data/dataset.csv --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" reports/* research_data/dataset.csv \
+              -t "Research $(date -u +%Y%m%d)" \
+              -n "RankIC 等评估详见 reports/report.json" \
+              -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA"
+          fi
+          echo "Release: $tag"

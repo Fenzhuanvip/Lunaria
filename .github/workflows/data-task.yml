@@ -1,0 +1,80 @@
+name: Data Task
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: '数据源：ak=A股 / yf=美股港股'
+        required: true
+        default: 'ak'
+        type: choice
+        options:
+          - ak
+          - yf
+      symbols:
+        description: '股票代码，逗号分隔（如 600519,000001 或 AAPL,0700.HK）'
+        required: true
+        default: '600519,000001'
+      start:
+        description: '开始日期 YYYY-MM-DD'
+        required: true
+        default: '2024-01-01'
+      end:
+        description: '结束日期 YYYY-MM-DD（留空=今天）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-task-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fetch:
+    name: Fetch stock data
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install data stack
+        run: pip install --no-cache-dir akshare yfinance pandas
+
+      - name: Fetch data
+        run: |
+          set -eu
+          python3 scripts/fetch_stock.py \
+            --source "${{ inputs.source }}" \
+            --symbols "${{ inputs.symbols }}" \
+            --start "${{ inputs.start }}" \
+            --end "${{ inputs.end }}" \
+            --outdir dist
+
+      - name: Upload CSVs to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          files=(dist/*.csv)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No CSV produced"
+            exit 1
+          fi
+          tag="data-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}"
+          gh release create "$tag" "${files[@]}" \
+            --title "Data $(date -u +%Y%m%d)" \
+            --notes "数据任务：source=${{ inputs.source }} symbols=${{ inputs.symbols }} range=${{ inputs.start }} ~ ${{ inputs.end || 'today' }}" \
+            --target "$GITHUB_SHA"
+          echo "Release created: $tag"
