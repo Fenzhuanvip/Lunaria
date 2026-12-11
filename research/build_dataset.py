@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""批量拉取行情并构建因子面板数据。
+"""构建全市场因子面板数据（动态股票池 + 分批限流退避 + parquet 输出）。
+
+股票池（--universe, 与 --symbols 二选一, symbols 优先）:
+  all      全 A（剔除 ST/退市），akshare 全 A 快照一次获取
+  hs300 / zz500 / csi1000   中证指数成分（中证指数公司接口）
 
 示例:
-  python3 research/build_dataset.py --source ak --start 2023-12-11 \
+  python3 research/build_dataset.py --universe all --start 2023-12-11 \
       --cachedir cache --outdir research_data
 
-缓存策略: 每只股票每次全量重拉并覆盖缓存（避免前复权基准漂移）;
-拉取失败(限流等)时回退上次缓存, 保证流水线可运行。
+限流策略: 批间 sleep + 瞬时错误指数退避重试(30/60/120s);
+单只最终失败回退上次缓存; 全市场约 5000 只, 预计 2-3 小时。
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ import argparse
 import datetime as dt
 import pathlib
 import sys
+import time
 
 import pandas as pd
 
@@ -24,14 +29,57 @@ from fetch_stock import FETCHERS  # noqa: E402
 
 from factor import FACTOR_COLS, LABEL_COL, compute_factors  # noqa: E402
 
-DEFAULT_SYMBOLS = (
-    "600519,000001,000333,600036,300750,601318,000858,600276,601888,300059,"
-    "600887,002415,000651,601012,600900,603288,002714,300015,600030,688111"
-)
+RATE_HINTS = ("限流", "断开", "rate limit", "push2", "too many",
+              "timed out", "timeout", "connection")
+INDEX_CODES = {"hs300": "000300", "zz500": "000905", "csi1000": "000852"}
 
-RENAME = {"日期": "date", "开盘": "open", "最高": "high", "最低": "low",
-          "收盘": "close", "成交量": "volume", "成交额": "amount"}
-KEEP = ["date", "open", "high", "low", "close", "volume", "amount"]
+
+def get_universe(name: str) -> list[str]:
+    """动态获取股票池代码列表（去重保序）。
+
+    注意避开东财 push2 行情源（与日线接口同源, 极易连带限流）:
+    全 A 用交易所列表接口, 指数成分走中证指数公司官网。
+    """
+    import akshare as ak
+    if name == "all":
+        info = ak.stock_info_a_code_name()  # 沪深交易所列表, 非 push2
+        pairs = list(zip(info["code"].astype(str), info["name"].astype(str)))
+        pool = [c for c, n in pairs
+                if "ST" not in n.upper() and "退" not in n]
+    elif name in INDEX_CODES:
+        cons = ak.index_stock_cons_csindex(INDEX_CODES[name])
+        pool = cons["成分券代码"].astype(str).tolist()
+    else:
+        raise ValueError(f"未知股票池: {name}")
+    seen, out = set(), []
+    for c in pool:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def is_transient(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(h in msg for h in RATE_HINTS)
+
+
+def fetch_with_retry(symbol: str, source: str, start: str, end: str,
+                     cachedir: pathlib.Path, retries: int = 3) -> str:
+    """单只拉取, 瞬时错误指数退避重试, 最终抛出由上层走缓存兜底。"""
+    for attempt in range(retries + 1):
+        try:
+            FETCHERS[source](symbol, start, end, cachedir)
+            return "已更新"
+        except Exception as exc:
+            if attempt < retries and is_transient(exc):
+                wait = 30 * (2 ** attempt)
+                print(f"  {symbol} 瞬时错误, 退避 {wait}s "
+                      f"({attempt + 1}/{retries}): {exc.__class__.__name__}",
+                      file=sys.stderr, flush=True)
+                time.sleep(wait)
+                continue
+            raise
 
 
 def csv_name(source: str, symbol: str) -> str:
@@ -51,18 +99,22 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
     return df.dropna(subset=["close"])
 
 
+RENAME = {"日期": "date", "开盘": "open", "最高": "high", "最低": "low",
+          "收盘": "close", "成交量": "volume", "成交额": "amount"}
+KEEP = ["date", "open", "high", "low", "close", "volume", "amount"]
+
+
 def load_one(symbol: str, source: str, start: str, end: str,
-             cachedir: pathlib.Path):
+             cachedir: pathlib.Path, retries: int):
     path = cachedir / csv_name(source, symbol)
     try:
-        FETCHERS[source](symbol, start, end, cachedir)
+        note = fetch_with_retry(symbol, source, start, end, cachedir, retries)
         df = pd.read_csv(path)
-        note = "已更新"
-    except Exception as exc:  # 限流/网络问题时用上次缓存兜底
+    except Exception as exc:
         if not path.exists():
             raise
         df = pd.read_csv(path)
-        note = f"回退缓存(本次拉取失败: {exc.__class__.__name__})"
+        note = f"回退缓存(拉取失败: {exc.__class__.__name__})"
     df = normalize(df)
     if len(df) < 60:
         raise ValueError(f"有效数据不足: 仅 {len(df)} 行")
@@ -72,14 +124,22 @@ def load_one(symbol: str, source: str, start: str, end: str,
 
 def main() -> int:
     default_start = (dt.date.today() - dt.timedelta(days=1096)).isoformat()
-    parser = argparse.ArgumentParser(description="构建因子面板数据")
+    parser = argparse.ArgumentParser(description="构建全市场因子面板")
+    parser.add_argument("--universe", default="all",
+                        choices=["all", "hs300", "zz500", "csi1000"])
+    parser.add_argument("--symbols", default="",
+                        help="逗号分隔自定义列表, 非空时覆盖 --universe")
     parser.add_argument("--source", choices=FETCHERS, default="ak")
-    parser.add_argument("--symbols", default=DEFAULT_SYMBOLS,
-                        help="逗号分隔, 留空用默认 20 只池")
     parser.add_argument("--start", default=default_start)
     parser.add_argument("--end", default=dt.date.today().isoformat())
     parser.add_argument("--cachedir", default="cache")
     parser.add_argument("--outdir", default="research_data")
+    parser.add_argument("--batch-size", type=int, default=50,
+                        help="每批数量, 批间 sleep")
+    parser.add_argument("--batch-pause", type=float, default=2.0,
+                        help="批间暂停秒数")
+    parser.add_argument("--retries", type=int, default=3,
+                        help="单只瞬时错误重试次数")
     args = parser.parse_args()
 
     cachedir = pathlib.Path(args.cachedir)
@@ -87,34 +147,61 @@ def main() -> int:
     cachedir.mkdir(parents=True, exist_ok=True)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+    if args.symbols.strip():
+        symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+        pool_desc = "自定义列表"
+    else:
+        print(f"获取股票池 {args.universe} ...", flush=True)
+        symbols = get_universe(args.universe)
+        pool_desc = args.universe
+    print(f"股票池[{pool_desc}]: {len(symbols)} 只, "
+          f"范围 {args.start} ~ {args.end}", flush=True)
+
+    t0 = time.time()
     parts, failed = [], []
-    for symbol in symbols:
+    n_ok = n_cache = 0
+    for i, symbol in enumerate(symbols, 1):
         try:
             df, note = load_one(symbol, args.source, args.start, args.end,
-                                cachedir)
+                                cachedir, args.retries)
             df["symbol"] = symbol
             parts.append(df)
-            print(f"{symbol}: {len(df)} 行 [{note}]", flush=True)
+            if "回退" in note:
+                n_cache += 1
+            else:
+                n_ok += 1
         except Exception as exc:
             failed.append(symbol)
-            print(f"::error::{symbol} 失败: {exc}", file=sys.stderr, flush=True)
+            print(f"::error::{symbol} 失败: {exc}", file=sys.stderr,
+                  flush=True)
+        if i % args.batch_size == 0:
+            elapsed = time.time() - t0
+            print(f"进度 {i}/{len(symbols)} ({i / len(symbols):.0%}), "
+                  f"成功 {n_ok}, 回退 {n_cache}, 失败 {len(failed)}, "
+                  f"耗时 {elapsed / 60:.1f}m", flush=True)
+            if i < len(symbols):
+                time.sleep(args.batch_pause)
 
     if not parts:
         print("::error::无任何股票数据可用", file=sys.stderr)
         return 1
 
     panel = pd.concat(parts, ignore_index=True)
-    out = outdir / "dataset.csv"
-    panel.to_csv(out, index=False)
+    out = outdir / "dataset.parquet"
+    panel.to_parquet(out, index=False)
     print(f"面板: {panel['symbol'].nunique()} 只 × "
           f"{panel['date'].nunique()} 个交易日 × "
-          f"{len(FACTOR_COLS)} 因子, 标签 {LABEL_COL}, 共 {len(panel)} 行")
+          f"{len(FACTOR_COLS)} 因子, 共 {len(panel)} 行", flush=True)
     print(f"日期范围: {panel['date'].min()} ~ {panel['date'].max()}")
-    print(f"输出: {out}")
+    print(f"输出: {out} (parquet, "
+          f"{out.stat().st_size / 1024 / 1024:.1f} MB)")
+    print(f"拉取汇总: 直接成功 {n_ok}, 回退缓存 {n_cache}, "
+          f"失败 {len(failed)}/{len(symbols)}, 总耗时 "
+          f"{(time.time() - t0) / 60:.1f} 分钟", flush=True)
     if failed:
-        print(f"失败 {len(failed)}/{len(symbols)}: {', '.join(failed)}")
-        return 1
+        (outdir / "failed_symbols.txt").write_text("\n".join(failed),
+                                                   encoding="utf-8")
+        print(f"失败清单已写入 {outdir}/failed_symbols.txt")
     return 0
 
 

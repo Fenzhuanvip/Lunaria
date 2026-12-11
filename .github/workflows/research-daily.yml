@@ -5,10 +5,16 @@ on:
     - cron: '30 7 * * 1-5'   # UTC 07:30 = 北京 15:30, 交易日盘后
   workflow_dispatch:
     inputs:
-      symbols:
-        description: '股票代码，逗号分隔（留空用默认 20 只池）'
+      universe:
+        description: '股票池'
         required: false
-        default: ''
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - hs300
+          - zz500
+          - csi1000
       source:
         description: '数据源'
         required: false
@@ -31,8 +37,9 @@ defaults:
 
 jobs:
   run:
-    name: Build dataset & train LGBM
+    name: Build full-market dataset & train LGBM
     runs-on: ubuntu-latest
+    timeout-minutes: 350   # 全市场约 2-3h, 6h 上限留余量
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -49,48 +56,51 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download data-cache -p 'AK_*.csv' -p 'YF_*.csv' \
-            -D cache -R "$GITHUB_REPOSITORY" || echo "无缓存（首次运行）"
+          gh release download data-cache -p 'cache.tar.gz' -D . \
+            -R "$GITHUB_REPOSITORY" || echo "无缓存（首次运行）"
+          if [ -f cache.tar.gz ]; then
+            mkdir -p cache && tar xzf cache.tar.gz -C cache && rm cache.tar.gz
+            echo "已恢复缓存: $(ls cache | wc -l) 只"
+          fi
 
       - name: Build dataset
         run: |
           set -eu
-          args=()
-          [ -n "${{ inputs.symbols }}" ] && args+=(--symbols "${{ inputs.symbols }}")
           python3 research/build_dataset.py \
+            --universe "${{ inputs.universe || 'all' }}" \
             --source "${{ inputs.source || 'ak' }}" \
             --start "$(date -u -d '3 years ago' +%F)" \
-            --cachedir cache --outdir research_data \
-            "${args[@]+"${args[@]}"}"
+            --cachedir cache --outdir research_data
 
       - name: Train & evaluate
         run: |
           set -eu
           python3 research/train_model.py \
-            --data research_data/dataset.csv --outdir reports
+            --data research_data/dataset.parquet --outdir reports
 
       - name: Publish cache & reports
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          # 数据缓存: 固定 tag data-cache, 每次覆盖更新（限流兜底用）
+          # 数据缓存: 打包为单个 tar.gz 覆盖更新（避免数千个 asset）
+          tar czf cache.tar.gz -C cache .
           if ! gh release view data-cache -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create data-cache cache/*.csv \
+            gh release create data-cache cache.tar.gz \
               -t "Data Cache" \
-              -n "最近一次成功构建的行情缓存, 流水线拉取失败时兜底" \
+              -n "最近一次成功构建的全市场行情缓存, 流水线拉取失败时兜底" \
               -R "$GITHUB_REPOSITORY"
           else
-            gh release upload data-cache cache/*.csv --clobber -R "$GITHUB_REPOSITORY"
+            gh release upload data-cache cache.tar.gz --clobber -R "$GITHUB_REPOSITORY"
           fi
           # 研究产物: 每次新 Release
           tag="research-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" reports/* research_data/dataset.csv --clobber -R "$GITHUB_REPOSITORY"
+            gh release upload "$tag" reports/* research_data/dataset.parquet --clobber -R "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" reports/* research_data/dataset.csv \
+            gh release create "$tag" reports/* research_data/dataset.parquet \
               -t "Research $(date -u +%Y%m%d)" \
-              -n "RankIC 等评估详见 reports/report.json" \
+              -n "全市场 RankIC 等评估详见 reports/report.json" \
               -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA"
           fi
           echo "Release: $tag"
