@@ -34,18 +34,43 @@ RATE_HINTS = ("限流", "断开", "rate limit", "push2", "too many",
 INDEX_CODES = {"hs300": "000300", "zz500": "000905", "csi1000": "000852"}
 
 
-def get_universe(name: str) -> list[str]:
+def _clean_a_pool(pairs) -> list[str]:
+    return [c for c, n in pairs
+            if "ST" not in n.upper() and "退" not in n]
+
+
+def get_universe(name: str, retries: int = 2) -> list[str]:
     """动态获取股票池代码列表（去重保序）。
 
-    注意避开东财 push2 行情源（与日线接口同源, 极易连带限流）:
-    全 A 用交易所列表接口, 指数成分走中证指数公司官网。
+    all: 首选东财快照（GitHub Actions 海外 runner 可达, 但本机易限流）,
+    失败退避重试后回退交易所列表接口（本机友好, 但对海外 IP 有地域拦截）。
+    指数成分: 中证指数公司官网。
     """
     import akshare as ak
     if name == "all":
-        info = ak.stock_info_a_code_name()  # 沪深交易所列表, 非 push2
-        pairs = list(zip(info["code"].astype(str), info["name"].astype(str)))
-        pool = [c for c, n in pairs
-                if "ST" not in n.upper() and "退" not in n]
+        pool, last_exc = None, None
+        for attempt in range(retries + 1):
+            try:
+                snap = ak.stock_zh_a_spot_em()
+                pool = _clean_a_pool(
+                    list(zip(snap["代码"].astype(str),
+                             snap["名称"].astype(str))))
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < retries:
+                    wait = 30 * (2 ** attempt)
+                    print(f"  全A快照(东财)失败, 退避 {wait}s: "
+                          f"{exc.__class__.__name__}", file=sys.stderr,
+                          flush=True)
+                    time.sleep(wait)
+        if pool is None:
+            print("  东财快照不可用, 回退交易所列表接口...", file=sys.stderr,
+                  flush=True)
+            info = ak.stock_info_a_code_name()
+            pool = _clean_a_pool(
+                list(zip(info["code"].astype(str),
+                         info["name"].astype(str))))
     elif name in INDEX_CODES:
         cons = ak.index_stock_cons_csindex(INDEX_CODES[name])
         pool = cons["成分券代码"].astype(str).tolist()
